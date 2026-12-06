@@ -21,18 +21,23 @@ private:
     int currentRed = 0;
     int currentGreen = 0;
     int currentBlue = 0;
+    int commandRed = 0;
+    int commandGreen = 0;
+    int commandBlue = 0;
     //int updateThreshold = 30;
     //bool shouldUpdate(int current, int new_value);
 
     static constexpr float LOCKED_POWER_LIMIT = 0.3f;   // 30% power
     static constexpr float UNLOCKED_POWER_LIMIT = 0.6f; // 60% power
-    float currentPowerLimit;
+    float currentPowerLimit = LOCKED_POWER_LIMIT;
     Preferences preferences;
     
     void applyPowerLimit(int& red, int& green, int& blue);
     void loadPowerLimit();
     void writePWM(int channel, int value);
     void updatePowerLimitFromPreferences();
+    void applyCurrentOutput();
+    void storePowerLimit(float limit);
 
 
     float updateThreshold = 5; // Initial threshold - no need to change this
@@ -55,7 +60,17 @@ public:
         green = currentGreen;
         blue = currentBlue;
     }
-    bool isUnlocked() const { return currentPowerLimit > LOCKED_POWER_LIMIT; }
+    // Values last requested, before color trim and the power limit.
+    void getCommandValues(int& red, int& green, int& blue) const {
+        red = commandRed;
+        green = commandGreen;
+        blue = commandBlue;
+    }
+    bool isUnlocked() const { return currentPowerLimit > LOCKED_POWER_LIMIT + 0.005f; }
+    int getPowerLimitPercent() const {
+        return static_cast<int>(currentPowerLimit * 100.0f + 0.5f);
+    }
+    void setPowerLimitPercent(int percent);
     void unlock();
     void resetToSafeMode();
     void checkAndUpdatePowerLimit();

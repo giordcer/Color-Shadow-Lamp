@@ -70,6 +70,44 @@
     .status-unlocked {
         background-color: #44ff44;
     }
+
+    .net-section {
+        color: aliceblue;
+        text-align: center;
+        margin: 28px auto 40px;
+        max-width: 360px;
+        padding: 0 16px;
+    }
+
+    .net-section label {
+        display: block;
+        text-align: left;
+        margin-top: 10px;
+        font-size: 0.9rem;
+    }
+
+    .net-section input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 8px;
+        margin-top: 4px;
+    }
+
+    .save-button {
+        background-color: #3d7eff;
+        color: white;
+        border: none;
+        padding: 10px 20px;
+        border-radius: 5px;
+        cursor: pointer;
+        margin-top: 16px;
+    }
+
+    .hint {
+        font-size: 0.85rem;
+        color: #c8c8c8;
+        text-align: left;
+    }
   </style>
 </head>
 <body>
@@ -84,6 +122,32 @@
       <button id="unlockButton" class="unlock-button">Unlock Full Power</button>
       <button id="resetButton" class="reset-button" style="display: none;">Reset to Safe Mode</button>
     </div>
+  </div>
+  <div class="net-section">
+    <h3>Home Assistant / MQTT</h3>
+    <p class="hint">The lamp joins this 2.4 GHz network as a station and keeps this access point. Leave a password blank to keep the one already saved. The broker must accept a username and password.</p>
+    <form id="netForm">
+      <label>Wi-Fi SSID
+        <input id="ssid" name="ssid" autocomplete="off">
+      </label>
+      <label>Wi-Fi password
+        <input id="wifi_password" name="wifi_password" type="password" autocomplete="new-password">
+      </label>
+      <label>MQTT host
+        <input id="mqtt_host" name="mqtt_host" autocomplete="off">
+      </label>
+      <label>MQTT port
+        <input id="mqtt_port" name="mqtt_port" inputmode="numeric" value="1883">
+      </label>
+      <label>MQTT username
+        <input id="mqtt_user" name="mqtt_user" autocomplete="off">
+      </label>
+      <label>MQTT password
+        <input id="mqtt_password" name="mqtt_password" type="password" autocomplete="new-password">
+      </label>
+      <button id="saveNet" class="save-button" type="submit">Save and connect</button>
+    </form>
+    <p id="netStatus">Checking network...</p>
   </div>
 </body>
 </html>

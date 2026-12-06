@@ -124,9 +124,18 @@ document.addEventListener('DOMContentLoaded', function () {
       .then(data => {
         console.log('Lock status response:', data); // Debug logging
         const unlocked = data.unlocked;
+        const pct = (typeof data.percent === 'number') ? data.percent : null;
         lockStatus.className = 'status-indicator ' + (unlocked ? 'status-unlocked' : 'status-locked');
-        lockStatusText.textContent = unlocked ? 'FULL POWER MODE' : 'SAFE MODE';
-        unlockButton.disabled = unlocked;
+        if (pct === null) {
+          lockStatusText.textContent = unlocked ? 'FULL POWER MODE' : 'SAFE MODE';
+        } else if (pct >= 60) {
+          lockStatusText.textContent = 'FULL POWER MODE (' + pct + '%)';
+        } else if (!unlocked) {
+          lockStatusText.textContent = 'SAFE MODE (' + pct + '%)';
+        } else {
+          lockStatusText.textContent = 'POWER LIMIT ' + pct + '%';
+        }
+        unlockButton.disabled = pct !== null ? pct >= 60 : unlocked;
         resetButton.style.display = unlocked ? 'inline-block' : 'none';
       })
       .catch(error => {
@@ -188,4 +197,83 @@ document.addEventListener('DOMContentLoaded', function () {
   updateLockStatus();
   // Poll every 5 seconds
   setInterval(updateLockStatus, 5000);
+
+  const netForm = document.getElementById('netForm');
+  const netStatus = document.getElementById('netStatus');
+  let netLoaded = false;
+
+  function updateNetStatus() {
+    if (!netStatus) {
+      return;
+    }
+    fetch('/netConfig')
+      .then(response => {
+        if (!response.ok) {
+          throw new Error('Network response was not ok');
+        }
+        return response.json();
+      })
+      .then(data => {
+        if (!netLoaded) {
+          const ssid = document.getElementById('ssid');
+          const host = document.getElementById('mqtt_host');
+          const port = document.getElementById('mqtt_port');
+          const user = document.getElementById('mqtt_user');
+          if (ssid) ssid.value = data.ssid || '';
+          if (host) host.value = data.mqtt_host || '';
+          if (port) port.value = data.mqtt_port || 1883;
+          if (user) user.value = data.mqtt_user || '';
+          netLoaded = true;
+        }
+        if (data.sta === 'connected') {
+          netStatus.textContent = 'Station connected' + (data.ip ? ' at ' + data.ip : '');
+        } else {
+          netStatus.textContent = 'Station not connected';
+        }
+      })
+      .catch(error => {
+        console.error('Error reading network settings:', error);
+        netStatus.textContent = 'Could not read network settings';
+      });
+  }
+
+  if (netForm) {
+    netForm.addEventListener('submit', function (event) {
+      event.preventDefault();
+      const saveButton = document.getElementById('saveNet');
+      if (saveButton) saveButton.disabled = true;
+      const body = 'ssid=' + encodeURIComponent(document.getElementById('ssid').value) +
+        '&wifi_password=' + encodeURIComponent(document.getElementById('wifi_password').value) +
+        '&mqtt_host=' + encodeURIComponent(document.getElementById('mqtt_host').value) +
+        '&mqtt_port=' + encodeURIComponent(document.getElementById('mqtt_port').value) +
+        '&mqtt_user=' + encodeURIComponent(document.getElementById('mqtt_user').value) +
+        '&mqtt_password=' + encodeURIComponent(document.getElementById('mqtt_password').value);
+      fetch('/netConfig', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: body
+      })
+        .then(response => {
+          if (!response.ok) {
+            throw new Error('Save failed');
+          }
+          netStatus.textContent = 'Saved. Connecting...';
+          document.getElementById('wifi_password').value = '';
+          document.getElementById('mqtt_password').value = '';
+          setTimeout(updateNetStatus, 2000);
+        })
+        .catch(error => {
+          console.error('Error saving network settings:', error);
+          alert('Failed to save network settings');
+        })
+        .finally(() => {
+          if (saveButton) saveButton.disabled = false;
+        });
+    });
+  }
+
+  updateNetStatus();
+  setInterval(updateNetStatus, 5000);
 });

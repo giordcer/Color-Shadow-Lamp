@@ -1,0 +1,533 @@
+#include "MqttLamp.h"
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+
+namespace {
+constexpr const char *EFFECT_RGB = "Direct knobs";
+constexpr const char *EFFECT_LTT = "Mixed (tint/temp/lum)";
+constexpr const char *EFFECT_HA = "Home Assistant";
+constexpr const char *EFFECT_WIFI = "WiFi (web UI)";
+constexpr const char *EFFECT_OFF = "Off";
+constexpr unsigned long DNS_RETRY_MS = 5000;
+}
+
+MqttLamp *MqttLamp::instance = nullptr;
+
+MqttLamp::MqttLamp(LEDController &controller, StateHandler &stateHandler, NetConfig &netConfig)
+    : led(controller), state(stateHandler), net(netConfig), client(wifiClient) {}
+
+void MqttLamp::callbackThunk(char *topic, byte *payload, unsigned int length) {
+    if (instance != nullptr) {
+        instance->handleMessage(topic, payload, length);
+    }
+}
+
+void MqttLamp::dnsTaskThunk(void *arg) {
+    static_cast<MqttLamp *>(arg)->dnsTask();
+}
+
+void MqttLamp::begin() {
+    instance = this;
+
+    uint64_t mac = ESP.getEfuseMac();
+    uint8_t b[6];
+    for (int i = 0; i < 6; i++) {
+        b[i] = static_cast<uint8_t>((mac >> (8 * i)) & 0xff);
+    }
+    snprintf(deviceId, sizeof(deviceId), "%02x%02x%02x%02x%02x%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5]);
+    snprintf(macColon, sizeof(macColon), "%02x:%02x:%02x:%02x:%02x:%02x",
+             b[0], b[1], b[2], b[3], b[4], b[5]);
+    snprintf(clientId, sizeof(clientId), "cs-%s", deviceId);
+    snprintf(topicAvail, sizeof(topicAvail), "color-shadow/%s/availability", deviceId);
+    snprintf(topicLightState, sizeof(topicLightState), "color-shadow/%s/light/state", deviceId);
+    snprintf(topicLightCmd, sizeof(topicLightCmd), "color-shadow/%s/light/set", deviceId);
+    snprintf(topicPowerState, sizeof(topicPowerState), "color-shadow/%s/power/state", deviceId);
+    snprintf(topicPowerCmd, sizeof(topicPowerCmd), "color-shadow/%s/power/set", deviceId);
+    snprintf(topicDiscLight, sizeof(topicDiscLight), "homeassistant/light/color_shadow_%s/config", deviceId);
+    snprintf(topicDiscPower, sizeof(topicDiscPower), "homeassistant/number/color_shadow_%s_power/config", deviceId);
+    snprintf(uniqueLight, sizeof(uniqueLight), "color_shadow_%s_light", deviceId);
+    snprintf(uniquePower, sizeof(uniquePower), "color_shadow_%s_power", deviceId);
+    snprintf(objectLight, sizeof(objectLight), "color_shadow_%s", deviceId);
+
+    wifiClient.setTimeout(1);
+    client.setBufferSize(1600);
+    client.setSocketTimeout(1);
+    client.setKeepAlive(30);
+    client.setCallback(callbackThunk);
+
+    if (dnsTaskHandle == nullptr) {
+        xTaskCreate(dnsTaskThunk, "mqtt-dns", 8192, this, 1, &dnsTaskHandle);
+    }
+
+    Serial.printf("MQTT device %s\n", deviceId);
+    Serial.printf("  state %s\n", topicLightState);
+    Serial.printf("  command %s\n", topicLightCmd);
+    Serial.printf("  availability %s\n", topicAvail);
+}
+
+void MqttLamp::reconfigure() {
+    if (client.connected()) {
+        client.disconnect();
+    }
+    wifiClient.stop();
+    ipReady = false;
+    resolvedHost[0] = '\0';
+    lastAttempt = 0;
+    backoffMs = 1000;
+    dirty = true;
+    powerDirty = true;
+}
+
+void MqttLamp::dnsTask() {
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        char host[65];
+        strncpy(host, dnsHost, sizeof(host) - 1);
+        host[sizeof(host) - 1] = '\0';
+
+        IPAddress result;
+        bool ok = false;
+        if (WiFi.status() == WL_CONNECTED && host[0] != '\0') {
+            ok = WiFi.hostByName(host, result) == 1;
+        }
+        if (ok) {
+            resolvedIp = result;
+            strncpy(resolvedHost, host, sizeof(resolvedHost) - 1);
+            resolvedHost[sizeof(resolvedHost) - 1] = '\0';
+            ipReady = true;
+            Serial.printf("MQTT host %s is %s\n", host, result.toString().c_str());
+        } else {
+            ipReady = false;
+            Serial.printf("MQTT DNS failed for %s\n", host);
+        }
+        dnsBusy = false;
+    }
+}
+
+bool MqttLamp::ensureResolved() {
+    const char *host = net.mqttHost();
+    if (host[0] == '\0') {
+        return false;
+    }
+
+    IPAddress literal;
+    if (literal.fromString(host)) {
+        resolvedIp = literal;
+        strncpy(resolvedHost, host, sizeof(resolvedHost) - 1);
+        resolvedHost[sizeof(resolvedHost) - 1] = '\0';
+        ipReady = true;
+        return true;
+    }
+
+    if (ipReady && strcmp(resolvedHost, host) == 0) {
+        return true;
+    }
+
+    if (dnsBusy || dnsTaskHandle == nullptr) {
+        return false;
+    }
+
+    unsigned long now = millis();
+    if (lastDnsAttempt != 0 && now - lastDnsAttempt < DNS_RETRY_MS) {
+        return false;
+    }
+    lastDnsAttempt = now;
+    strncpy(dnsHost, host, sizeof(dnsHost) - 1);
+    dnsHost[sizeof(dnsHost) - 1] = '\0';
+    ipReady = false;
+    dnsBusy = true;
+    xTaskNotifyGive(dnsTaskHandle);
+    return false;
+}
+
+bool MqttLamp::connectBroker() {
+    if (!ensureResolved()) {
+        return false;
+    }
+
+    client.setServer(resolvedIp, net.mqttPort());
+    // TCP timeout is milliseconds. PubSubClient then waits at most one second
+    // for CONNACK, and only if the broker accepts the socket and stalls.
+    if (!wifiClient.connected()) {
+        if (!wifiClient.connect(resolvedIp, net.mqttPort(), 250)) {
+            wifiClient.stop();
+            return false;
+        }
+    }
+
+    const char *user = net.mqttUser();
+    const char *pass = net.mqttPassword();
+    bool ok;
+    if (user[0] != '\0') {
+        ok = client.connect(clientId, user, pass, topicAvail, 1, true, "offline");
+    } else {
+        ok = client.connect(clientId, topicAvail, 1, true, "offline");
+    }
+    if (!ok) {
+        wifiClient.stop();
+        Serial.printf("MQTT connect failed (%d)\n", client.state());
+        return false;
+    }
+
+    client.subscribe(topicLightCmd);
+    client.subscribe(topicPowerCmd);
+    client.publish(topicAvail, "online", true);
+    publishDiscovery();
+    dirty = true;
+    powerDirty = true;
+    lastState[0] = '\0';
+    lastPower = -1;
+    Serial.printf("MQTT connected to %s:%u\n", net.mqttHost(), net.mqttPort());
+    return true;
+}
+
+void MqttLamp::fillDevice(JsonObject device) {
+    JsonArray ids = device["identifiers"].to<JsonArray>();
+    ids.add(objectLight);
+    device["name"] = "Color Shadow Lamp";
+    device["manufacturer"] = "RCTestFlight";
+    device["model"] = "Color Shadow Lamp";
+    device["sw_version"] = "1.1.0-ha";
+    JsonArray connections = device["connections"].to<JsonArray>();
+    JsonArray mac = connections.add<JsonArray>();
+    mac.add("mac");
+    mac.add(macColon);
+}
+
+void MqttLamp::publishDiscovery() {
+    {
+        JsonDocument doc;
+        doc["name"] = "Light";
+        doc["unique_id"] = uniqueLight;
+        doc["object_id"] = objectLight;
+        doc["has_entity_name"] = true;
+        doc["schema"] = "json";
+        doc["brightness"] = true;
+        doc["effect"] = true;
+        JsonArray modes = doc["supported_color_modes"].to<JsonArray>();
+        modes.add("rgb");
+        JsonArray effects = doc["effect_list"].to<JsonArray>();
+        effects.add(EFFECT_HA);
+        effects.add(EFFECT_RGB);
+        effects.add(EFFECT_LTT);
+        effects.add(EFFECT_WIFI);
+        effects.add(EFFECT_OFF);
+        doc["state_topic"] = topicLightState;
+        doc["command_topic"] = topicLightCmd;
+        doc["availability_topic"] = topicAvail;
+        doc["payload_available"] = "online";
+        doc["payload_not_available"] = "offline";
+        fillDevice(doc["device"].to<JsonObject>());
+
+        char payload[1400];
+        size_t n = serializeJson(doc, payload, sizeof(payload));
+        if (n == 0 || n >= sizeof(payload)) {
+            Serial.printf("MQTT light discovery did not fit (%u)\n", static_cast<unsigned>(n));
+        } else if (!client.publish(topicDiscLight, payload, true)) {
+            Serial.println("MQTT light discovery publish failed");
+        } else {
+            Serial.printf("MQTT light discovery %u bytes\n", static_cast<unsigned>(n));
+        }
+    }
+
+    {
+        JsonDocument doc;
+        doc["name"] = "Power limit";
+        doc["unique_id"] = uniquePower;
+        doc["has_entity_name"] = true;
+        doc["command_topic"] = topicPowerCmd;
+        doc["state_topic"] = topicPowerState;
+        doc["availability_topic"] = topicAvail;
+        doc["payload_available"] = "online";
+        doc["payload_not_available"] = "offline";
+        doc["min"] = 10;
+        doc["max"] = 60;
+        doc["step"] = 1;
+        doc["mode"] = "slider";
+        doc["unit_of_measurement"] = "%";
+        doc["icon"] = "mdi:flash";
+        fillDevice(doc["device"].to<JsonObject>());
+
+        char payload[900];
+        size_t n = serializeJson(doc, payload, sizeof(payload));
+        if (n == 0 || n >= sizeof(payload)) {
+            Serial.printf("MQTT power discovery did not fit (%u)\n", static_cast<unsigned>(n));
+        } else if (!client.publish(topicDiscPower, payload, true)) {
+            Serial.println("MQTT power discovery publish failed");
+        }
+    }
+}
+
+const char *MqttLamp::effectFor(OperationMode mode) const {
+    switch (mode) {
+        case OperationMode::RGB:
+            return EFFECT_RGB;
+        case OperationMode::LTT:
+            return EFFECT_LTT;
+        case OperationMode::WIFI:
+            return EFFECT_WIFI;
+        case OperationMode::REMOTE:
+            return EFFECT_HA;
+        case OperationMode::OFF:
+            return EFFECT_OFF;
+    }
+    return EFFECT_OFF;
+}
+
+bool MqttLamp::physicalEffect(const char *effect, OperationMode &mode) const {
+    if (strcmp(effect, EFFECT_RGB) == 0) {
+        mode = OperationMode::RGB;
+        return true;
+    }
+    if (strcmp(effect, EFFECT_LTT) == 0) {
+        mode = OperationMode::LTT;
+        return true;
+    }
+    if (strcmp(effect, EFFECT_WIFI) == 0) {
+        mode = OperationMode::WIFI;
+        return true;
+    }
+    if (strcmp(effect, EFFECT_OFF) == 0) {
+        mode = OperationMode::OFF;
+        return true;
+    }
+    return false;
+}
+
+void MqttLamp::seedFromLamp(bool keepBrightness) {
+    int cr, cg, cb;
+    led.getCommandValues(cr, cg, cb);
+    int maxc = cr;
+    if (cg > maxc) {
+        maxc = cg;
+    }
+    if (cb > maxc) {
+        maxc = cb;
+    }
+    if (maxc <= 0) {
+        return;
+    }
+    haR = static_cast<uint8_t>(cr * 255 / maxc);
+    haG = static_cast<uint8_t>(cg * 255 / maxc);
+    haB = static_cast<uint8_t>(cb * 255 / maxc);
+    if (!keepBrightness) {
+        int brightness = maxc * 255 / 2047;
+        if (brightness < 1) {
+            brightness = 1;
+        }
+        if (brightness > 255) {
+            brightness = 255;
+        }
+        haBrightness = static_cast<uint8_t>(brightness);
+    }
+}
+
+void MqttLamp::handleMessage(char *topic, byte *payload, unsigned int length) {
+    if (topic == nullptr || payload == nullptr) {
+        return;
+    }
+
+    if (strcmp(topic, topicPowerCmd) == 0) {
+        char tmp[16];
+        unsigned n = length < sizeof(tmp) - 1 ? length : sizeof(tmp) - 1;
+        memcpy(tmp, payload, n);
+        tmp[n] = '\0';
+        if (tmp[0] < '0' || tmp[0] > '9') {
+            return;
+        }
+        led.setPowerLimitPercent(atoi(tmp));
+        powerDirty = true;
+        return;
+    }
+
+    if (strcmp(topic, topicLightCmd) != 0 || length == 0 || length > 512) {
+        return;
+    }
+
+    JsonDocument doc;
+    if (deserializeJson(doc, payload, length)) {
+        Serial.println("MQTT light payload was not JSON");
+        return;
+    }
+
+    bool effectPhysical = false;
+    bool wantRemote = false;
+    bool hadColor = false;
+    bool hadBrightness = false;
+
+    if (doc["effect"].is<const char *>()) {
+        const char *effect = doc["effect"];
+        OperationMode mode = OperationMode::OFF;
+        if (physicalEffect(effect, mode)) {
+            state.setPhysicalMode(mode);
+            effectPhysical = true;
+        } else if (strcmp(effect, EFFECT_HA) == 0) {
+            wantRemote = true;
+        }
+    }
+
+    JsonObject color = doc["color"];
+    if (!color.isNull() && color["r"].is<int>() && color["g"].is<int>() && color["b"].is<int>()) {
+        int r = color["r"].as<int>();
+        int g = color["g"].as<int>();
+        int b = color["b"].as<int>();
+        haR = static_cast<uint8_t>(constrain(r, 0, 255));
+        haG = static_cast<uint8_t>(constrain(g, 0, 255));
+        haB = static_cast<uint8_t>(constrain(b, 0, 255));
+        hadColor = true;
+        if (!effectPhysical) {
+            wantRemote = true;
+        }
+    }
+
+    if (!doc["brightness"].isNull()) {
+        int brightness = doc["brightness"].as<int>();
+        haBrightness = static_cast<uint8_t>(constrain(brightness, 0, 255));
+        hadBrightness = true;
+        if (!effectPhysical) {
+            wantRemote = true;
+        }
+    }
+
+    if (doc["state"].is<const char *>()) {
+        const char *st = doc["state"];
+        if (strcmp(st, "OFF") == 0 && !effectPhysical) {
+            state.setPhysicalMode(OperationMode::OFF);
+            wantRemote = false;
+        } else if (strcmp(st, "ON") == 0 && !effectPhysical) {
+            if (!hadBrightness && haBrightness == 0) {
+                haBrightness = 255;
+            }
+            wantRemote = true;
+        }
+    }
+
+    if (wantRemote) {
+        if (!hadColor) {
+            seedFromLamp(hadBrightness);
+        }
+        state.enterRemote();
+        pendingApply = true;
+    }
+    dirty = true;
+}
+
+void MqttLamp::applyRemoteOutput() {
+    int32_t scale = static_cast<int32_t>(haBrightness) * 2047;
+    int r = static_cast<int>(static_cast<int32_t>(haR) * scale / (255 * 255));
+    int g = static_cast<int>(static_cast<int32_t>(haG) * scale / (255 * 255));
+    int b = static_cast<int>(static_cast<int32_t>(haB) * scale / (255 * 255));
+    led.setPWMDirectly(r, g, b);
+}
+
+void MqttLamp::publishReports() {
+    unsigned long now = millis();
+    if (!dirty && !powerDirty && now - lastCheck < 250) {
+        return;
+    }
+    lastCheck = now;
+
+    OperationMode mode = state.getCurrentMode();
+    bool on = false;
+    int brightness = 0;
+    int r = 0;
+    int g = 0;
+    int b = 0;
+    const char *effect = effectFor(mode);
+
+    if (mode == OperationMode::REMOTE) {
+        brightness = haBrightness;
+        r = haR;
+        g = haG;
+        b = haB;
+        on = haBrightness > 0;
+    } else if (mode != OperationMode::OFF) {
+        int cr, cg, cb;
+        led.getCommandValues(cr, cg, cb);
+        int maxc = cr;
+        if (cg > maxc) {
+            maxc = cg;
+        }
+        if (cb > maxc) {
+            maxc = cb;
+        }
+        if (maxc > 8) {
+            on = true;
+            brightness = maxc * 255 / 2047;
+            if (brightness < 1) {
+                brightness = 1;
+            }
+            r = cr * 255 / maxc;
+            g = cg * 255 / maxc;
+            b = cb * 255 / maxc;
+        }
+    }
+
+    JsonDocument doc;
+    doc["state"] = on ? "ON" : "OFF";
+    doc["brightness"] = brightness;
+    doc["color_mode"] = "rgb";
+    JsonObject color = doc["color"].to<JsonObject>();
+    color["r"] = r;
+    color["g"] = g;
+    color["b"] = b;
+    doc["effect"] = effect;
+
+    char payload[384];
+    size_t n = serializeJson(doc, payload, sizeof(payload));
+    bool stateChanged = n > 0 && n < sizeof(payload) && strcmp(payload, lastState) != 0;
+    if ((dirty || stateChanged || now - lastPublish >= 15000) && n > 0 && n < sizeof(payload)) {
+        if (client.publish(topicLightState, payload, true)) {
+            strncpy(lastState, payload, sizeof(lastState) - 1);
+            lastState[sizeof(lastState) - 1] = '\0';
+            lastPublish = now;
+            dirty = false;
+        }
+    }
+
+    int percent = led.getPowerLimitPercent();
+    if (powerDirty || percent != lastPower || now - lastPublish >= 15000) {
+        char power[8];
+        snprintf(power, sizeof(power), "%d", percent);
+        if (client.publish(topicPowerState, power, true)) {
+            lastPower = percent;
+            powerDirty = false;
+        }
+    }
+}
+
+void MqttLamp::loop() {
+    if (!net.hasMqtt()) {
+        return;
+    }
+    if (WiFi.status() != WL_CONNECTED) {
+        if (client.connected()) {
+            client.disconnect();
+        }
+        return;
+    }
+
+    if (!client.connected()) {
+        unsigned long now = millis();
+        if (lastAttempt != 0 && now - lastAttempt < backoffMs) {
+            return;
+        }
+        lastAttempt = now;
+        if (!connectBroker()) {
+            backoffMs = backoffMs < 2000 ? 2000 : backoffMs * 2;
+            if (backoffMs > 60000) {
+                backoffMs = 60000;
+            }
+            return;
+        }
+        backoffMs = 2000;
+    }
+
+    client.loop();
+    if (pendingApply && state.getCurrentMode() == OperationMode::REMOTE) {
+        applyRemoteOutput();
+        pendingApply = false;
+    }
+    publishReports();
+}

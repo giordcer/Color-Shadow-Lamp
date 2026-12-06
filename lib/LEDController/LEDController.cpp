@@ -37,9 +37,51 @@ void LEDController::begin() {
 void LEDController::updatePowerLimitFromPreferences() {
     preferences.begin("led", false);
     bool unlocked = preferences.getBool("unlocked", false);
-    currentPowerLimit = unlocked ? UNLOCKED_POWER_LIMIT : LOCKED_POWER_LIMIT;
+    float fallback = unlocked ? UNLOCKED_POWER_LIMIT : LOCKED_POWER_LIMIT;
+    // Missing key returns fallback, so lamps that only stored the bool keep
+    // the safe 30% limit or the unlocked 60% limit.
+    float stored = preferences.getFloat("limit", fallback);
+    if (stored < 0.10f || stored > UNLOCKED_POWER_LIMIT + 0.001f) {
+        stored = fallback;
+    }
+    currentPowerLimit = stored;
     preferences.end();
     Serial.printf("Power limit updated to: %f\n", currentPowerLimit);
+}
+
+void LEDController::storePowerLimit(float limit) {
+    preferences.begin("led", false);
+    preferences.putFloat("limit", limit);
+    preferences.putBool("unlocked", limit > LOCKED_POWER_LIMIT + 0.005f);
+    preferences.end();
+    currentPowerLimit = limit;
+}
+
+void LEDController::applyCurrentOutput() {
+    writePWM(redChannel, currentRed);
+    writePWM(greenChannel, currentGreen);
+    writePWM(blueChannel, currentBlue);
+}
+
+void LEDController::setPowerLimitPercent(int percent) {
+    if (percent < 10) {
+        percent = 10;
+    }
+    // The web UI's full-power ceiling stays the hard maximum.
+    const int maxPercent = static_cast<int>(UNLOCKED_POWER_LIMIT * 100.0f + 0.5f);
+    if (percent > maxPercent) {
+        percent = maxPercent;
+    }
+
+    float limit = percent / 100.0f;
+    if (percent == static_cast<int>(LOCKED_POWER_LIMIT * 100.0f + 0.5f)) {
+        limit = LOCKED_POWER_LIMIT;
+    } else if (percent == maxPercent) {
+        limit = UNLOCKED_POWER_LIMIT;
+    }
+    storePowerLimit(limit);
+    applyCurrentOutput();
+    Serial.printf("Power limit set to %d%%\n", percent);
 }
 
 void LEDController::loadPowerLimit() {
@@ -51,17 +93,13 @@ void LEDController::checkAndUpdatePowerLimit() {
 }
 
 void LEDController::unlock() {
-    preferences.begin("led", false);
-    preferences.putBool("unlocked", true);
-    preferences.end();
-    currentPowerLimit = UNLOCKED_POWER_LIMIT;
+    storePowerLimit(UNLOCKED_POWER_LIMIT);
+    applyCurrentOutput();
 }
 
 void LEDController::resetToSafeMode() {
-    preferences.begin("led", false);
-    preferences.putBool("unlocked", false);
-    preferences.end();
-    currentPowerLimit = LOCKED_POWER_LIMIT;
+    storePowerLimit(LOCKED_POWER_LIMIT);
+    applyCurrentOutput();
 }
 
 void LEDController::applyPowerLimit(int& red, int& green, int& blue) {
@@ -84,6 +122,10 @@ void LEDController::setPWMDirectly(int red, int green, int blue) {
     red = constrain(red, 0, 2047);
     green = constrain(green, 0, 2047);
     blue = constrain(blue, 0, 2047);
+
+    commandRed = red;
+    commandGreen = green;
+    commandBlue = blue;
 
     // Apply RGB trim values
     red = static_cast<int>(red * RED_TRIM);

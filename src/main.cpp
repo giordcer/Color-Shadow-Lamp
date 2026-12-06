@@ -3,6 +3,8 @@
 #include "LTTController.h"
 #include "WiFiManager.h"
 #include "State.h"
+#include "NetConfig.h"
+#include "MqttLamp.h"
 
 const int RED_PIN = 5;
 const int GREEN_PIN = 6;
@@ -13,6 +15,7 @@ const int POT_GREEN_PIN = 3;
 const int POT_BLUE_PIN = 0;
 
 const int MOVING_AVERAGE_SIZE = 8; // Size of the moving average window
+const int KNOB_TAKEOVER = 120;     // Counts of travel that cancel Home Assistant control
 
 int pot1Values[MOVING_AVERAGE_SIZE] = {0};
 int pot2Values[MOVING_AVERAGE_SIZE] = {0};
@@ -32,8 +35,12 @@ LEDController ledController(
     0, 1, 2);
 
 LTTController lttController(ledController);
-WiFiManager wifiManager(ledController);
+NetConfig netConfig;
+WiFiManager wifiManager(ledController, netConfig);
 StateHandler stateHandler(ledController);
+MqttLamp mqttLamp(ledController, stateHandler, netConfig);
+
+unsigned long bootMillis = 0;
 
 int readAveragedADC(int pin, int samples = 4)
 {
@@ -60,6 +67,10 @@ void setup()
   Serial.begin(115200);
   ledController.begin();
   stateHandler.begin();
+  netConfig.begin();
+  wifiManager.startStation(true);
+  mqttLamp.begin();
+  bootMillis = millis();
 
   analogSetAttenuation(ADC_2_5db);
   analogSetPinAttenuation(POT_RED_PIN, ADC_2_5db);
@@ -69,6 +80,14 @@ void setup()
 
 void loop()
 {
+  wifiManager.loop();
+  if (netConfig.applyQueued())
+  {
+    wifiManager.startStation(true);
+    mqttLamp.reconfigure();
+  }
+  mqttLamp.loop();
+
   static unsigned long lastUpdate = 0;
   const unsigned long UPDATE_INTERVAL = 20;
 
@@ -77,11 +96,6 @@ void loop()
   {
     lastUpdate = currentMillis;
     stateHandler.update();
-
-    if (stateHandler.getCurrentMode() == OperationMode::WIFI)
-    {
-      wifiManager.update();
-    }
 
     int pot1 = readAveragedADC(POT_RED_PIN);
     int pot2 = readAveragedADC(POT_GREEN_PIN);
@@ -109,8 +123,51 @@ void loop()
     //Serial.print(", pot3: ");
     //Serial.println(pot3);
 
+    static bool remoteSnapshotValid = false;
+    static int snap1 = 0;
+    static int snap2 = 0;
+    static int snap3 = 0;
+    static unsigned long remoteSince = 0;
+
+    OperationMode mode = stateHandler.getCurrentMode();
+    if (mode == OperationMode::REMOTE)
+    {
+      if (!remoteSnapshotValid && currentMillis - bootMillis > 500)
+      {
+        snap1 = pot1;
+        snap2 = pot2;
+        snap3 = pot3;
+        remoteSnapshotValid = true;
+        remoteSince = currentMillis;
+      }
+      else if (remoteSnapshotValid && currentMillis - remoteSince > 1500)
+      {
+        int d1 = pot1 - snap1;
+        int d2 = pot2 - snap2;
+        int d3 = pot3 - snap3;
+        if (d1 < 0) d1 = -d1;
+        if (d2 < 0) d2 = -d2;
+        if (d3 < 0) d3 = -d3;
+        if (d1 > KNOB_TAKEOVER || d2 > KNOB_TAKEOVER || d3 > KNOB_TAKEOVER)
+        {
+          stateHandler.relinquishToKnobs();
+          mode = stateHandler.getCurrentMode();
+          remoteSnapshotValid = false;
+        }
+      }
+    }
+    else
+    {
+      remoteSnapshotValid = false;
+    }
+
     static bool wasInWiFiMode = false;
-    bool isInWiFiMode = stateHandler.getCurrentMode() == OperationMode::WIFI;
+    bool isInWiFiMode = mode == OperationMode::WIFI;
+
+    if (isInWiFiMode)
+    {
+      wifiManager.update();
+    }
 
     if (isInWiFiMode && !wasInWiFiMode)
     {
@@ -125,7 +182,7 @@ void loop()
     }
     wasInWiFiMode = isInWiFiMode;
 
-    switch (stateHandler.getCurrentMode())
+    switch (mode)
     {
     case OperationMode::RGB:
       // pot1 is LEFT (physically red), pot3 is RIGHT (physically blue)
@@ -135,7 +192,12 @@ void loop()
     case OperationMode::LTT:
       lttController.updateLTT(pot1, pot2, pot3);
       break;
+    case OperationMode::REMOTE:
+      mqttLamp.applyRemoteOutput();
+      break;
     case OperationMode::OFF:
+      ledController.setPWMDirectly(0, 0, 0);
+      break;
     case OperationMode::WIFI:
       // LED control happens via WiFi in WIFI mode
       break;
