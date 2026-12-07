@@ -112,9 +112,101 @@ void LEDController::applyPowerLimit(int& red, int& green, int& blue) {
     }
 }
 
+LEDController::KickState* LEDController::kickStateFor(int channel) {
+    if (channel < 0 || channel >= KICK_CHANNEL_MAX) {
+        return nullptr;
+    }
+    return &kicks_[channel];
+}
+
+bool LEDController::kickEnabled(int channel) const {
+    if (channel == redChannel) {
+        return KICK_ENABLE_RED;
+    }
+    if (channel == greenChannel) {
+        return KICK_ENABLE_GREEN;
+    }
+    if (channel == blueChannel) {
+        return KICK_ENABLE_BLUE;
+    }
+    return false;
+}
+
+unsigned long LEDController::kickDurationMs(int channel) const {
+    if (channel == blueChannel) {
+        return KICK_DURATION_MS_BLUE;
+    }
+    if (channel == greenChannel) {
+        return KICK_DURATION_MS_GREEN;
+    }
+    return KICK_DURATION_MS_RED;
+}
+
 void LEDController::writePWM(int channel, int value) {
-    value = static_cast<int>(value * currentPowerLimit);
-    ledcWrite(channel, value);
+    const int maxCount = pwmMax();
+    value = constrain(value, 0, maxCount);
+    const int targetActual = static_cast<int>(value * currentPowerLimit);
+    const int limitedMax = static_cast<int>(maxCount * currentPowerLimit);
+
+    KickState* ks = kickStateFor(channel);
+    if (ks == nullptr || !kickEnabled(channel)) {
+        if (ks != nullptr) {
+            ks->active = false;
+            ks->lastActual = targetActual;
+        }
+        ledcWrite(channel, targetActual);
+        return;
+    }
+
+    if (ks->active) {
+        if (targetActual <= KICK_OFF_THRESHOLD) {
+            ks->active = false;
+            ks->pendingValue = value;
+            ks->lastActual = targetActual;
+            ledcWrite(channel, targetActual);
+            return;
+        }
+        ks->pendingValue = value;
+        if (targetActual >= limitedMax) {
+            ks->active = false;
+            ks->lastActual = targetActual;
+            ledcWrite(channel, targetActual);
+            return;
+        }
+        // Already kicking: keep the boost on and just remember the new target.
+        ledcWrite(channel, limitedMax);
+        return;
+    }
+
+    const bool fromOff = ks->lastActual <= KICK_OFF_THRESHOLD;
+    if (fromOff && targetActual > KICK_OFF_THRESHOLD && targetActual < limitedMax) {
+        ks->active = true;
+        ks->endMs = millis() + kickDurationMs(channel);
+        ks->pendingValue = value;
+        ledcWrite(channel, limitedMax);
+        return;
+    }
+
+    ks->lastActual = targetActual;
+    ledcWrite(channel, targetActual);
+}
+
+void LEDController::update() {
+    const unsigned long now = millis();
+    const int channels[] = {redChannel, greenChannel, blueChannel};
+    for (int channel : channels) {
+        KickState* ks = kickStateFor(channel);
+        if (ks == nullptr || !ks->active) {
+            continue;
+        }
+        if ((int32_t)(now - ks->endMs) < 0) {
+            continue;
+        }
+        const int targetActual = static_cast<int>(ks->pendingValue * currentPowerLimit);
+        ledcWrite(channel, targetActual);
+        ks->lastActual = targetActual;
+        ks->active = false;
+    }
 }
 
 void LEDController::setPWMDirectly(int red, int green, int blue) {
@@ -160,12 +252,26 @@ void LEDController::setPWMDirectly(int red, int green, int blue) {
 }
 
 bool LEDController::shouldUpdate(int current, int new_value) {
+    // Always accept off <-> on so a low first command still reaches writePWM
+    // and can trigger kick-start. The idle noise threshold would otherwise
+    // swallow small turn-on values.
+    if (current <= KICK_CMD_OFF_THRESHOLD && new_value > KICK_CMD_OFF_THRESHOLD) {
+        lastChangeTime = millis();
+        updateThreshold = minThreshold;
+        return true;
+    }
+    if (current > KICK_CMD_OFF_THRESHOLD && new_value <= KICK_CMD_OFF_THRESHOLD) {
+        lastChangeTime = millis();
+        updateThreshold = minThreshold;
+        return true;
+    }
+
     if(abs(current - new_value) > noiseThreshold){ //if the noise threshold is exceeded
         lastChangeTime = millis(); //start a timer
         updateThreshold = minThreshold; //make the pots sensative
     } else if (millis() - lastChangeTime > idleTimeThreshold) { //if the timer is up
             updateThreshold = noiseThreshold;
         }
-    
+
   return abs(current - new_value) > updateThreshold;
 }

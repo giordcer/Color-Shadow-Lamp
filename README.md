@@ -14,6 +14,8 @@ The lamp can be controlled from Home Assistant over MQTT. There is no ESPHome. T
 
 The safe limit stored for a new lamp is still 30% (`unlocked` false in Preferences). Unlocking from the web UI, or setting the power-limit entity to 60, raises it to the existing full-power ceiling of 60%. Home Assistant cannot set the limit above 60%.
 
+When a color channel goes from off to a low duty cycle, the controller pulses that channel at the current power-limited maximum for a few tens of milliseconds, then drops to the commanded level. This kick-start gets the blue LED (and the other channels) to light at low settings without raising the steady-state limit. PWM is unchanged: 19 kHz, 11-bit.
+
 This firmware does not read a heatsink temperature sensor, and it does not switch the LEDs off at 63°C. That 63°C line is only the warning shown by the web UI. Because MQTT cannot write the PWM pins itself, it also cannot bypass the power limit the LED driver already applies.
 
 ### What you need to fill in

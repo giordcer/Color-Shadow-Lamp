@@ -87,6 +87,7 @@ void loop()
     mqttLamp.reconfigure();
   }
   mqttLamp.loop();
+  ledController.update();
 
   static unsigned long lastUpdate = 0;
   const unsigned long UPDATE_INTERVAL = 20;

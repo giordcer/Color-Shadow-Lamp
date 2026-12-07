@@ -39,6 +39,33 @@ private:
     void applyCurrentOutput();
     void storePowerLimit(float limit);
 
+    // Per-channel MOSFET/LED kick-start. A channel that was off and is
+    // commanded to a low duty gets a brief pulse at the power-limited
+    // maximum, then drops to the target. begin() swaps the red and blue
+    // LEDC channels onto the pins, so kick is enabled on all three.
+    static constexpr int KICK_OFF_THRESHOLD = 4;       // actual PWM counts treated as off
+    static constexpr int KICK_CMD_OFF_THRESHOLD = 8;   // post-trim command treated as off
+    static constexpr unsigned long KICK_DURATION_MS_RED = 50;
+    static constexpr unsigned long KICK_DURATION_MS_GREEN = 50;
+    static constexpr unsigned long KICK_DURATION_MS_BLUE = 70;
+    static constexpr bool KICK_ENABLE_RED = true;
+    static constexpr bool KICK_ENABLE_GREEN = true;
+    static constexpr bool KICK_ENABLE_BLUE = true;
+    static constexpr int KICK_CHANNEL_MAX = 8;
+
+    struct KickState {
+        bool active = false;
+        unsigned long endMs = 0;
+        int pendingValue = 0;
+        int lastActual = 0;
+    };
+
+    KickState kicks_[KICK_CHANNEL_MAX];
+
+    KickState* kickStateFor(int channel);
+    bool kickEnabled(int channel) const;
+    unsigned long kickDurationMs(int channel) const;
+    int pwmMax() const { return (1 << resolution) - 1; }
 
     float updateThreshold = 5; // Initial threshold - no need to change this
     float noiseThreshold = 20; // Max pot noise level should be below this
@@ -74,6 +101,8 @@ public:
     void unlock();
     void resetToSafeMode();
     void checkAndUpdatePowerLimit();
+    // End any expired kick-start pulses. Call from loop() often; no delay.
+    void update();
 
     bool shouldUpdate(int current, int new_value);
     void adjustThreshold(int current, int new_value);
