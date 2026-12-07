@@ -52,6 +52,7 @@ private:
     static constexpr bool KICK_ENABLE_GREEN = true;
     static constexpr bool KICK_ENABLE_BLUE = true;
     static constexpr int KICK_CHANNEL_MAX = 8;
+    static constexpr int KICK_POWER_DEFAULT = 50; // percent of the power-limited max
 
     struct KickState {
         bool active = false;
@@ -61,6 +62,10 @@ private:
     };
 
     KickState kicks_[KICK_CHANNEL_MAX];
+    int kickPowerPercent_ = KICK_POWER_DEFAULT;
+
+    void loadKickPower();
+    int kickDutyActual(int limitedMax, int targetActual) const;
 
     KickState* kickStateFor(int channel);
     bool kickEnabled(int channel) const;
@@ -98,6 +103,8 @@ public:
         return static_cast<int>(currentPowerLimit * 100.0f + 0.5f);
     }
     void setPowerLimitPercent(int percent);
+    int getKickPowerPercent() const { return kickPowerPercent_; }
+    void setKickPowerPercent(int percent);
     void unlock();
     void resetToSafeMode();
     void checkAndUpdatePowerLimit();

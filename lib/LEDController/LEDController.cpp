@@ -32,6 +32,7 @@ void LEDController::begin() {
     ledcWrite(blueChannel, 0);
 
     loadPowerLimit();
+    loadKickPower();
 }
 
 void LEDController::updatePowerLimitFromPreferences() {
@@ -82,6 +83,47 @@ void LEDController::setPowerLimitPercent(int percent) {
     storePowerLimit(limit);
     applyCurrentOutput();
     Serial.printf("Power limit set to %d%%\n", percent);
+}
+
+void LEDController::loadKickPower() {
+    preferences.begin("led", false);
+    int stored = preferences.getInt("kickpct", KICK_POWER_DEFAULT);
+    preferences.end();
+    if (stored < 0) {
+        stored = 0;
+    }
+    if (stored > 100) {
+        stored = 100;
+    }
+    kickPowerPercent_ = stored;
+    Serial.printf("Kick power set to %d%% of the limited maximum\n", kickPowerPercent_);
+}
+
+void LEDController::setKickPowerPercent(int percent) {
+    if (percent < 0) {
+        percent = 0;
+    }
+    if (percent > 100) {
+        percent = 100;
+    }
+    // Snap to the same 5% steps Home Assistant exposes.
+    percent = ((percent + 2) / 5) * 5;
+    preferences.begin("led", false);
+    preferences.putInt("kickpct", percent);
+    preferences.end();
+    kickPowerPercent_ = percent;
+    Serial.printf("Kick power set to %d%% of the limited maximum\n", percent);
+}
+
+int LEDController::kickDutyActual(int limitedMax, int targetActual) const {
+    if (kickPowerPercent_ <= 0) {
+        return targetActual;
+    }
+    int level = static_cast<int>(limitedMax * (kickPowerPercent_ / 100.0f));
+    if (level < targetActual) {
+        return targetActual;
+    }
+    return level;
 }
 
 void LEDController::loadPowerLimit() {
@@ -158,6 +200,8 @@ void LEDController::writePWM(int channel, int value) {
         return;
     }
 
+    const int kickDuty = kickDutyActual(limitedMax, targetActual);
+
     if (ks->active) {
         if (targetActual <= KICK_OFF_THRESHOLD) {
             ks->active = false;
@@ -167,23 +211,23 @@ void LEDController::writePWM(int channel, int value) {
             return;
         }
         ks->pendingValue = value;
-        if (targetActual >= limitedMax) {
+        if (kickDuty <= targetActual) {
             ks->active = false;
             ks->lastActual = targetActual;
             ledcWrite(channel, targetActual);
             return;
         }
         // Already kicking: keep the boost on and just remember the new target.
-        ledcWrite(channel, limitedMax);
+        ledcWrite(channel, kickDuty);
         return;
     }
 
     const bool fromOff = ks->lastActual <= KICK_OFF_THRESHOLD;
-    if (fromOff && targetActual > KICK_OFF_THRESHOLD && targetActual < limitedMax) {
+    if (fromOff && targetActual > KICK_OFF_THRESHOLD && kickDuty > targetActual) {
         ks->active = true;
         ks->endMs = millis() + kickDurationMs(channel);
         ks->pendingValue = value;
-        ledcWrite(channel, limitedMax);
+        ledcWrite(channel, kickDuty);
         return;
     }
 

@@ -48,10 +48,14 @@ private:
     char topicLightCmd[64] = {};
     char topicPowerState[72] = {};
     char topicPowerCmd[72] = {};
+    char topicKickState[72] = {};
+    char topicKickCmd[72] = {};
     char topicDiscLight[80] = {};
     char topicDiscPower[96] = {};
+    char topicDiscKick[96] = {};
     char uniqueLight[40] = {};
     char uniquePower[40] = {};
+    char uniqueKick[40] = {};
     char objectLight[40] = {};
 
     uint8_t haR = 255;
@@ -61,6 +65,7 @@ private:
     bool pendingApply = false;
     bool dirty = true;
     bool powerDirty = true;
+    bool kickDirty = true;
 
     IPAddress resolvedIp;
     volatile bool ipReady = false;
@@ -75,6 +80,7 @@ private:
     unsigned long lastPublish = 0;
     unsigned long lastCheck = 0;
     int lastPower = -1;
+    int lastKick = -1;
     char lastState[384] = {};
 };
 

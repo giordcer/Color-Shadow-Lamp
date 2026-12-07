@@ -14,7 +14,7 @@ The lamp can be controlled from Home Assistant over MQTT. There is no ESPHome. T
 
 The safe limit stored for a new lamp is still 30% (`unlocked` false in Preferences). Unlocking from the web UI, or setting the power-limit entity to 60, raises it to the existing full-power ceiling of 60%. Home Assistant cannot set the limit above 60%.
 
-When a color channel goes from off to a low duty cycle, the controller pulses that channel at the current power-limited maximum for a few tens of milliseconds, then drops to the commanded level. This kick-start gets the blue LED (and the other channels) to light at low settings without raising the steady-state limit. PWM is unchanged: 19 kHz, 11-bit.
+When a color channel goes from off to a low duty cycle, the controller pulses that channel at the current power-limited maximum for a few tens of milliseconds, then drops to the commanded level. Kick height is a percentage of that limited maximum (default 50%; 100% is a full limited pulse, 0 disables it) and is stored in Preferences. It never goes below the commanded duty. This kick-start gets the blue LED (and the other channels) to light at low settings without raising the steady-state limit. Duration stays fixed: 70 ms for blue, 50 ms for red and green. PWM is unchanged: 19 kHz, 11-bit.
 
 This firmware does not read a heatsink temperature sensor, and it does not switch the LEDs off at 63°C. That 63°C line is only the warning shown by the web UI. Because MQTT cannot write the PWM pins itself, it also cannot bypass the power limit the LED driver already applies.
 
@@ -71,11 +71,12 @@ Discovery is published under the default `homeassistant` prefix and uses one dev
 | --- | --- | --- | --- |
 | Light (JSON schema: on/off, RGB, brightness, effect) | `homeassistant/light/color_shadow_<id>/config` | `color-shadow/<id>/light/set` | `color-shadow/<id>/light/state` |
 | Power limit number, 10–60% | `homeassistant/number/color_shadow_<id>_power/config` | `color-shadow/<id>/power/set` | `color-shadow/<id>/power/state` |
+| Kick power number, 0–100% in steps of 5 (config) | `homeassistant/number/color_shadow_<id>_kick/config` | `color-shadow/<id>/kick/set` | `color-shadow/<id>/kick/state` |
 | Availability, retained, with LWT | | | `color-shadow/<id>/availability` (`online` / `offline`) |
 
 Do not retain the command topics. The lamp retains discovery, availability, and state.
 
-The light command is a Home Assistant JSON schema payload, for example `{"state":"ON","brightness":128,"color":{"r":255,"g":80,"b":40}}` or `{"effect":"Direct knobs"}`. The power command is a plain number, for example `45`.
+The light command is a Home Assistant JSON schema payload, for example `{"state":"ON","brightness":128,"color":{"r":255,"g":80,"b":40}}` or `{"effect":"Direct knobs"}`. The power command is a plain number, for example `45`. The kick-power command is the same, for example `50`.
 
 Reconnects are non-blocking aside from a short TCP attempt (about 250 ms) and, if the broker accepts the socket but does not answer, a one-second MQTT timeout. The wait backs off from 2 seconds to 60 seconds. Hostname lookup runs on its own task so a slow DNS server does not stall the knob loop. An IP address for the broker skips that lookup.
 

@@ -44,10 +44,14 @@ void MqttLamp::begin() {
     snprintf(topicLightCmd, sizeof(topicLightCmd), "color-shadow/%s/light/set", deviceId);
     snprintf(topicPowerState, sizeof(topicPowerState), "color-shadow/%s/power/state", deviceId);
     snprintf(topicPowerCmd, sizeof(topicPowerCmd), "color-shadow/%s/power/set", deviceId);
+    snprintf(topicKickState, sizeof(topicKickState), "color-shadow/%s/kick/state", deviceId);
+    snprintf(topicKickCmd, sizeof(topicKickCmd), "color-shadow/%s/kick/set", deviceId);
     snprintf(topicDiscLight, sizeof(topicDiscLight), "homeassistant/light/color_shadow_%s/config", deviceId);
     snprintf(topicDiscPower, sizeof(topicDiscPower), "homeassistant/number/color_shadow_%s_power/config", deviceId);
+    snprintf(topicDiscKick, sizeof(topicDiscKick), "homeassistant/number/color_shadow_%s_kick/config", deviceId);
     snprintf(uniqueLight, sizeof(uniqueLight), "color_shadow_%s_light", deviceId);
     snprintf(uniquePower, sizeof(uniquePower), "color_shadow_%s_power", deviceId);
+    snprintf(uniqueKick, sizeof(uniqueKick), "color_shadow_%s_kick", deviceId);
     snprintf(objectLight, sizeof(objectLight), "color_shadow_%s", deviceId);
 
     wifiClient.setTimeout(1);
@@ -77,6 +81,7 @@ void MqttLamp::reconfigure() {
     backoffMs = 1000;
     dirty = true;
     powerDirty = true;
+    kickDirty = true;
 }
 
 void MqttLamp::dnsTask() {
@@ -172,12 +177,15 @@ bool MqttLamp::connectBroker() {
 
     client.subscribe(topicLightCmd);
     client.subscribe(topicPowerCmd);
+    client.subscribe(topicKickCmd);
     client.publish(topicAvail, "online", true);
     publishDiscovery();
     dirty = true;
     powerDirty = true;
+    kickDirty = true;
     lastState[0] = '\0';
     lastPower = -1;
+    lastKick = -1;
     Serial.printf("MQTT connected to %s:%u\n", net.mqttHost(), net.mqttPort());
     return true;
 }
@@ -255,6 +263,34 @@ void MqttLamp::publishDiscovery() {
             Serial.printf("MQTT power discovery did not fit (%u)\n", static_cast<unsigned>(n));
         } else if (!client.publish(topicDiscPower, payload, true)) {
             Serial.println("MQTT power discovery publish failed");
+        }
+    }
+
+    {
+        JsonDocument doc;
+        doc["name"] = "Kick power";
+        doc["unique_id"] = uniqueKick;
+        doc["has_entity_name"] = true;
+        doc["entity_category"] = "config";
+        doc["command_topic"] = topicKickCmd;
+        doc["state_topic"] = topicKickState;
+        doc["availability_topic"] = topicAvail;
+        doc["payload_available"] = "online";
+        doc["payload_not_available"] = "offline";
+        doc["min"] = 0;
+        doc["max"] = 100;
+        doc["step"] = 5;
+        doc["mode"] = "slider";
+        doc["unit_of_measurement"] = "%";
+        doc["icon"] = "mdi:flash-outline";
+        fillDevice(doc["device"].to<JsonObject>());
+
+        char payload[900];
+        size_t n = serializeJson(doc, payload, sizeof(payload));
+        if (n == 0 || n >= sizeof(payload)) {
+            Serial.printf("MQTT kick discovery did not fit (%u)\n", static_cast<unsigned>(n));
+        } else if (!client.publish(topicDiscKick, payload, true)) {
+            Serial.println("MQTT kick discovery publish failed");
         }
     }
 }
@@ -341,6 +377,19 @@ void MqttLamp::handleMessage(char *topic, byte *payload, unsigned int length) {
         return;
     }
 
+    if (strcmp(topic, topicKickCmd) == 0) {
+        char tmp[16];
+        unsigned n = length < sizeof(tmp) - 1 ? length : sizeof(tmp) - 1;
+        memcpy(tmp, payload, n);
+        tmp[n] = '\0';
+        if (tmp[0] < '0' || tmp[0] > '9') {
+            return;
+        }
+        led.setKickPowerPercent(atoi(tmp));
+        kickDirty = true;
+        return;
+    }
+
     if (strcmp(topic, topicLightCmd) != 0 || length == 0 || length > 512) {
         return;
     }
@@ -423,7 +472,7 @@ void MqttLamp::applyRemoteOutput() {
 
 void MqttLamp::publishReports() {
     unsigned long now = millis();
-    if (!dirty && !powerDirty && now - lastCheck < 250) {
+    if (!dirty && !powerDirty && !kickDirty && now - lastCheck < 250) {
         return;
     }
     lastCheck = now;
@@ -493,6 +542,16 @@ void MqttLamp::publishReports() {
         if (client.publish(topicPowerState, power, true)) {
             lastPower = percent;
             powerDirty = false;
+        }
+    }
+
+    int kick = led.getKickPowerPercent();
+    if (kickDirty || kick != lastKick || now - lastPublish >= 15000) {
+        char kickBuf[8];
+        snprintf(kickBuf, sizeof(kickBuf), "%d", kick);
+        if (client.publish(topicKickState, kickBuf, true)) {
+            lastKick = kick;
+            kickDirty = false;
         }
     }
 }
