@@ -5,6 +5,7 @@
 #include "State.h"
 #include "NetConfig.h"
 #include "MqttLamp.h"
+#include "LampOTA.h"
 
 const int RED_PIN = 5;
 const int GREEN_PIN = 6;
@@ -39,6 +40,7 @@ NetConfig netConfig;
 WiFiManager wifiManager(ledController, netConfig);
 StateHandler stateHandler(ledController);
 MqttLamp mqttLamp(ledController, stateHandler, netConfig);
+LampOTA lampOta;
 
 unsigned long bootMillis = 0;
 
@@ -87,6 +89,7 @@ void loop()
     mqttLamp.reconfigure();
   }
   mqttLamp.loop();
+  lampOta.loop();
   ledController.update();
 
   static unsigned long lastUpdate = 0;

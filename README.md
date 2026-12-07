@@ -90,3 +90,17 @@ pio run -t uploadfs
 ```
 
 Use the same button-and-power sequence as a blank chip if the USB port does not enumerate. Do not commit `include/secrets.h`.
+
+The current partition table (`min_spiffs.csv`) already has two OTA app slots of 1,875 KB and a 128 KB SPIFFS partition, so enabling OTA does not require a partition change.
+
+After the lamp is on the home Wi-Fi, later firmware updates can use ArduinoOTA instead of USB. The password lives in `include/secrets.h` as `SECRET_OTA_PASSWORD` (gitignored). The host is `colorshadow.local`, port 3232. The first flash, and any filesystem update, is still USB:
+
+```bash
+pio run -e ota -t upload
+# or, if mDNS does not resolve:
+pio run -e ota -t upload --upload-port <lamp-ip>
+```
+
+The `ota` environment reads the password from `secrets.h`. This updates firmware only; run `pio run -t uploadfs` over USB if the web UI in `data/` changed. If `SECRET_OTA_PASSWORD` is empty, OTA is not started.
+
+

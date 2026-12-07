@@ -30,3 +30,7 @@
 #ifndef SECRET_MQTT_PASSWORD
 #define SECRET_MQTT_PASSWORD ""
 #endif
+
+#ifndef SECRET_OTA_PASSWORD
+#define SECRET_OTA_PASSWORD ""
+#endif
