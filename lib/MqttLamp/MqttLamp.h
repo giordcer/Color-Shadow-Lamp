@@ -29,6 +29,8 @@ private:
     bool connectBroker();
     void publishDiscovery();
     void publishReports();
+    void publishCalibrationDiscovery();
+    void publishCalibrationReports();
     void fillDevice(JsonObject device);
     const char *effectFor(OperationMode mode) const;
     bool physicalEffect(const char *effect, OperationMode &mode) const;
@@ -56,6 +58,19 @@ private:
     char uniqueLight[40] = {};
     char uniquePower[40] = {};
     char uniqueKick[40] = {};
+
+    // Calibration: strength plus per-channel gains at 10/20/30%.
+    // Index = channel * 3 + knot, channel 0 red, 1 green, 2 blue.
+    static constexpr int CAL_ENTITIES = 9;
+    char topicCalStrengthState[72] = {};
+    char topicCalStrengthCmd[72] = {};
+    char topicCalResetCmd[72] = {};
+    char topicCalState[CAL_ENTITIES][72] = {};
+    char topicCalCmd[CAL_ENTITIES][72] = {};
+    char topicDiscCalStrength[96] = {};
+    char topicDiscCalReset[96] = {};
+    char topicDiscCal[CAL_ENTITIES][96] = {};
+    bool calDirty = true;
     char objectLight[40] = {};
 
     uint8_t haR = 255;

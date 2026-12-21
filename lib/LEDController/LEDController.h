@@ -39,6 +39,38 @@ private:
     void applyCurrentOutput();
     void storePowerLimit(float limit);
 
+    // Brightness-dependent color calibration. Low-duty white comes out
+    // yellow-green (blue, and to a lesser extent red, fall off faster than
+    // green), so each channel gets a gain that depends on the drive level.
+    // Gains are stored as percent, 100 = unchanged, at three knots of the
+    // white-equivalent brightness: 10%, 20% and 30%. Between knots the gain
+    // is linearly interpolated; from 30% to 100% it returns to 100, so full
+    // brightness keeps the existing color. Strength scales the whole
+    // correction, and 0 turns it off.
+    static constexpr int CAL_KNOTS = 3;
+    static constexpr int CAL_CHANNELS = 3;
+    static constexpr int CAL_GAIN_MIN = 25;
+    static constexpr int CAL_GAIN_MAX = 3000;
+    static constexpr int CAL_STRENGTH_DEFAULT = 100;
+    // Measured 2026-12-20 from photos of white at 10%..100%, white-balanced
+    // against the TV text, referenced to the 80-100% white.
+    static constexpr int CAL_GAIN_DEFAULT[CAL_CHANNELS][CAL_KNOTS] = {
+        {111, 119, 107},   // red at 10%, 20%, 30%
+        {100, 100, 100},   // green
+        {1916, 186, 110},  // blue
+    };
+    int calStrength_ = CAL_STRENGTH_DEFAULT;
+    int calGain_[CAL_CHANNELS][CAL_KNOTS] = {
+        {111, 119, 107},
+        {100, 100, 100},
+        {1916, 186, 110},
+    };
+    void loadCalibration();
+    void saveCalibration();
+    // channelIdx: 0 red, 1 green, 2 blue. value is the post-trim command.
+    int applyCalibration(int channelIdx, int value, float trim) const;
+    float calibrationGain(int channelIdx, float levelPercent) const;
+
     // Per-channel MOSFET/LED kick-start. A channel that was off and is
     // commanded to a low duty gets a brief pulse at the power-limited
     // maximum, then drops to the target. begin() swaps the red and blue
@@ -110,6 +142,14 @@ public:
     void checkAndUpdatePowerLimit();
     // End any expired kick-start pulses. Call from loop() often; no delay.
     void update();
+
+    // Calibration controls. channelIdx 0 red, 1 green, 2 blue; knot 0,1,2 =
+    // 10%, 20%, 30%. Gains are percent (100 = unchanged).
+    int getCalibrationStrength() const { return calStrength_; }
+    void setCalibrationStrength(int percent);
+    int getCalibrationGain(int channelIdx, int knot) const;
+    void setCalibrationGain(int channelIdx, int knot, int percent);
+    void resetCalibrationDefaults();
 
     bool shouldUpdate(int current, int new_value);
     void adjustThreshold(int current, int new_value);

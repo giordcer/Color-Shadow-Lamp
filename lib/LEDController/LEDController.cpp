@@ -1,5 +1,7 @@
 #include "LEDController.h"
 
+constexpr int LEDController::CAL_GAIN_DEFAULT[LEDController::CAL_CHANNELS][LEDController::CAL_KNOTS];
+
 LEDController::LEDController(
     int rPin, int gPin, int bPin,
     int rChannel, int gChannel, int bChannel,
@@ -33,6 +35,7 @@ void LEDController::begin() {
 
     loadPowerLimit();
     loadKickPower();
+    loadCalibration();
 }
 
 void LEDController::updatePowerLimitFromPreferences() {
@@ -59,9 +62,9 @@ void LEDController::storePowerLimit(float limit) {
 }
 
 void LEDController::applyCurrentOutput() {
-    writePWM(redChannel, currentRed);
-    writePWM(greenChannel, currentGreen);
-    writePWM(blueChannel, currentBlue);
+    writePWM(redChannel, applyCalibration(0, currentRed, RED_TRIM));
+    writePWM(greenChannel, applyCalibration(1, currentGreen, GREEN_TRIM));
+    writePWM(blueChannel, applyCalibration(2, currentBlue, BLUE_TRIM));
 }
 
 void LEDController::setPowerLimitPercent(int percent) {
@@ -124,6 +127,124 @@ int LEDController::kickDutyActual(int limitedMax, int targetActual) const {
         return targetActual;
     }
     return level;
+}
+
+
+void LEDController::loadCalibration() {
+    preferences.begin("led", true);
+    calStrength_ = preferences.getInt("calstr", CAL_STRENGTH_DEFAULT);
+    const char* keys[CAL_CHANNELS][CAL_KNOTS] = {
+        {"calr10", "calr20", "calr30"},
+        {"calg10", "calg20", "calg30"},
+        {"calb10", "calb20", "calb30"},
+    };
+    for (int c = 0; c < CAL_CHANNELS; c++) {
+        for (int k = 0; k < CAL_KNOTS; k++) {
+            calGain_[c][k] = preferences.getInt(keys[c][k], CAL_GAIN_DEFAULT[c][k]);
+        }
+    }
+    preferences.end();
+    calStrength_ = constrain(calStrength_, 0, 100);
+    for (int c = 0; c < CAL_CHANNELS; c++) {
+        for (int k = 0; k < CAL_KNOTS; k++) {
+            calGain_[c][k] = constrain(calGain_[c][k], CAL_GAIN_MIN, CAL_GAIN_MAX);
+        }
+    }
+    Serial.printf("Calibration strength %d%%\n", calStrength_);
+}
+
+void LEDController::saveCalibration() {
+    preferences.begin("led", false);
+    preferences.putInt("calstr", calStrength_);
+    const char* keys[CAL_CHANNELS][CAL_KNOTS] = {
+        {"calr10", "calr20", "calr30"},
+        {"calg10", "calg20", "calg30"},
+        {"calb10", "calb20", "calb30"},
+    };
+    for (int c = 0; c < CAL_CHANNELS; c++) {
+        for (int k = 0; k < CAL_KNOTS; k++) {
+            preferences.putInt(keys[c][k], calGain_[c][k]);
+        }
+    }
+    preferences.end();
+}
+
+void LEDController::setCalibrationStrength(int percent) {
+    calStrength_ = constrain(percent, 0, 100);
+    saveCalibration();
+    applyCurrentOutput();
+    Serial.printf("Calibration strength set to %d%%\n", calStrength_);
+}
+
+int LEDController::getCalibrationGain(int channelIdx, int knot) const {
+    if (channelIdx < 0 || channelIdx >= CAL_CHANNELS || knot < 0 || knot >= CAL_KNOTS) {
+        return 100;
+    }
+    return calGain_[channelIdx][knot];
+}
+
+void LEDController::setCalibrationGain(int channelIdx, int knot, int percent) {
+    if (channelIdx < 0 || channelIdx >= CAL_CHANNELS || knot < 0 || knot >= CAL_KNOTS) {
+        return;
+    }
+    calGain_[channelIdx][knot] = constrain(percent, CAL_GAIN_MIN, CAL_GAIN_MAX);
+    saveCalibration();
+    applyCurrentOutput();
+}
+
+void LEDController::resetCalibrationDefaults() {
+    calStrength_ = CAL_STRENGTH_DEFAULT;
+    for (int c = 0; c < CAL_CHANNELS; c++) {
+        for (int k = 0; k < CAL_KNOTS; k++) {
+            calGain_[c][k] = CAL_GAIN_DEFAULT[c][k];
+        }
+    }
+    saveCalibration();
+    applyCurrentOutput();
+}
+
+// Gain (1.0 = unchanged) for a channel at a white-equivalent brightness level.
+float LEDController::calibrationGain(int channelIdx, float levelPercent) const {
+    const float knots[CAL_KNOTS] = {10.0f, 20.0f, 30.0f};
+    float g[CAL_KNOTS];
+    for (int k = 0; k < CAL_KNOTS; k++) {
+        g[k] = calGain_[channelIdx][k] / 100.0f;
+    }
+    if (levelPercent <= knots[0]) {
+        return g[0];
+    }
+    if (levelPercent >= 100.0f) {
+        return 1.0f;
+    }
+    if (levelPercent <= knots[1]) {
+        float t = (levelPercent - knots[0]) / (knots[1] - knots[0]);
+        return g[0] + t * (g[1] - g[0]);
+    }
+    if (levelPercent <= knots[2]) {
+        float t = (levelPercent - knots[1]) / (knots[2] - knots[1]);
+        return g[1] + t * (g[2] - g[1]);
+    }
+    float t = (levelPercent - knots[2]) / (100.0f - knots[2]);
+    return g[2] + t * (1.0f - g[2]);
+}
+
+// value is the post-trim command (0..2047). The level is expressed as the
+// white brightness that would drive this channel to this command, scaled by
+// the power limit relative to the 30% limit the calibration photos were taken
+// at, so the curve follows the actual PWM duty.
+int LEDController::applyCalibration(int channelIdx, int value, float trim) const {
+    if (value <= 0 || calStrength_ <= 0) {
+        return value;
+    }
+    if (trim <= 0.0f) {
+        return value;
+    }
+    float level = (static_cast<float>(value) / 2047.0f) / trim * 100.0f
+                  * (currentPowerLimit / LOCKED_POWER_LIMIT);
+    float gain = calibrationGain(channelIdx, level);
+    gain = 1.0f + (calStrength_ / 100.0f) * (gain - 1.0f);
+    int out = static_cast<int>(value * gain + 0.5f);
+    return constrain(out, 0, 2047);
 }
 
 void LEDController::loadPowerLimit() {
@@ -282,15 +403,15 @@ void LEDController::setPWMDirectly(int red, int green, int blue) {
     if (updateRed || updateGreen || updateBlue) {
         if (updateRed) {
             currentRed = red;
-            writePWM(redChannel, red);
+            writePWM(redChannel, applyCalibration(0, red, RED_TRIM));
         }
         if (updateGreen) {
             currentGreen = green;
-            writePWM(greenChannel, green);
+            writePWM(greenChannel, applyCalibration(1, green, GREEN_TRIM));
         }
         if (updateBlue) {
             currentBlue = blue;
-            writePWM(blueChannel, blue);
+            writePWM(blueChannel, applyCalibration(2, blue, BLUE_TRIM));
         }
     }
 }

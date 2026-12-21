@@ -52,6 +52,23 @@ void MqttLamp::begin() {
     snprintf(uniqueLight, sizeof(uniqueLight), "color_shadow_%s_light", deviceId);
     snprintf(uniquePower, sizeof(uniquePower), "color_shadow_%s_power", deviceId);
     snprintf(uniqueKick, sizeof(uniqueKick), "color_shadow_%s_kick", deviceId);
+    snprintf(topicCalStrengthState, sizeof(topicCalStrengthState), "color-shadow/%s/cal/strength/state", deviceId);
+    snprintf(topicCalStrengthCmd, sizeof(topicCalStrengthCmd), "color-shadow/%s/cal/strength/set", deviceId);
+    snprintf(topicCalResetCmd, sizeof(topicCalResetCmd), "color-shadow/%s/cal/reset/set", deviceId);
+    snprintf(topicDiscCalStrength, sizeof(topicDiscCalStrength), "homeassistant/number/color_shadow_%s_cal_strength/config", deviceId);
+    snprintf(topicDiscCalReset, sizeof(topicDiscCalReset), "homeassistant/button/color_shadow_%s_cal_reset/config", deviceId);
+    {
+        const char *ch[3] = {"r", "g", "b"};
+        const int knots[3] = {10, 20, 30};
+        for (int c = 0; c < 3; c++) {
+            for (int k = 0; k < 3; k++) {
+                int i = c * 3 + k;
+                snprintf(topicCalState[i], sizeof(topicCalState[i]), "color-shadow/%s/cal/%s%d/state", deviceId, ch[c], knots[k]);
+                snprintf(topicCalCmd[i], sizeof(topicCalCmd[i]), "color-shadow/%s/cal/%s%d/set", deviceId, ch[c], knots[k]);
+                snprintf(topicDiscCal[i], sizeof(topicDiscCal[i]), "homeassistant/number/color_shadow_%s_cal_%s%d/config", deviceId, ch[c], knots[k]);
+            }
+        }
+    }
     snprintf(objectLight, sizeof(objectLight), "color_shadow_%s", deviceId);
 
     wifiClient.setTimeout(1);
@@ -82,6 +99,7 @@ void MqttLamp::reconfigure() {
     dirty = true;
     powerDirty = true;
     kickDirty = true;
+    calDirty = true;
 }
 
 void MqttLamp::dnsTask() {
@@ -178,11 +196,17 @@ bool MqttLamp::connectBroker() {
     client.subscribe(topicLightCmd);
     client.subscribe(topicPowerCmd);
     client.subscribe(topicKickCmd);
+    client.subscribe(topicCalStrengthCmd);
+    client.subscribe(topicCalResetCmd);
+    for (int i = 0; i < CAL_ENTITIES; i++) {
+        client.subscribe(topicCalCmd[i]);
+    }
     client.publish(topicAvail, "online", true);
     publishDiscovery();
     dirty = true;
     powerDirty = true;
     kickDirty = true;
+    calDirty = true;
     lastState[0] = '\0';
     lastPower = -1;
     lastKick = -1;
@@ -293,6 +317,95 @@ void MqttLamp::publishDiscovery() {
             Serial.println("MQTT kick discovery publish failed");
         }
     }
+
+    publishCalibrationDiscovery();
+}
+
+
+static void calEntityName(int i, char *out, size_t n) {
+    const char *names[3] = {"Red", "Green", "Blue"};
+    const int knots[3] = {10, 20, 30};
+    snprintf(out, n, "%s correction at %d%%", names[i / 3], knots[i % 3]);
+}
+
+void MqttLamp::publishCalibrationDiscovery() {
+    {
+        JsonDocument doc;
+        doc["name"] = "Calibration strength";
+        char uid[56];
+        snprintf(uid, sizeof(uid), "color_shadow_%s_cal_strength", deviceId);
+        doc["unique_id"] = uid;
+        doc["has_entity_name"] = true;
+        doc["entity_category"] = "config";
+        doc["command_topic"] = topicCalStrengthCmd;
+        doc["state_topic"] = topicCalStrengthState;
+        doc["availability_topic"] = topicAvail;
+        doc["payload_available"] = "online";
+        doc["payload_not_available"] = "offline";
+        doc["min"] = 0;
+        doc["max"] = 100;
+        doc["step"] = 5;
+        doc["mode"] = "slider";
+        doc["unit_of_measurement"] = "%";
+        doc["icon"] = "mdi:tune-variant";
+        fillDevice(doc["device"].to<JsonObject>());
+        char payload[900];
+        size_t n = serializeJson(doc, payload, sizeof(payload));
+        if (n > 0 && n < sizeof(payload)) {
+            client.publish(topicDiscCalStrength, payload, true);
+        }
+    }
+    {
+        JsonDocument doc;
+        doc["name"] = "Reset calibration";
+        char uid[56];
+        snprintf(uid, sizeof(uid), "color_shadow_%s_cal_reset", deviceId);
+        doc["unique_id"] = uid;
+        doc["has_entity_name"] = true;
+        doc["entity_category"] = "config";
+        doc["command_topic"] = topicCalResetCmd;
+        doc["payload_press"] = "PRESS";
+        doc["availability_topic"] = topicAvail;
+        doc["payload_available"] = "online";
+        doc["payload_not_available"] = "offline";
+        doc["icon"] = "mdi:restore";
+        fillDevice(doc["device"].to<JsonObject>());
+        char payload[900];
+        size_t n = serializeJson(doc, payload, sizeof(payload));
+        if (n > 0 && n < sizeof(payload)) {
+            client.publish(topicDiscCalReset, payload, true);
+        }
+    }
+    for (int i = 0; i < CAL_ENTITIES; i++) {
+        JsonDocument doc;
+        char name[40];
+        calEntityName(i, name, sizeof(name));
+        doc["name"] = name;
+        char uid[56];
+        const char *ch[3] = {"r", "g", "b"};
+        const int knots[3] = {10, 20, 30};
+        snprintf(uid, sizeof(uid), "color_shadow_%s_cal_%s%d", deviceId, ch[i / 3], knots[i % 3]);
+        doc["unique_id"] = uid;
+        doc["has_entity_name"] = true;
+        doc["entity_category"] = "config";
+        doc["command_topic"] = topicCalCmd[i];
+        doc["state_topic"] = topicCalState[i];
+        doc["availability_topic"] = topicAvail;
+        doc["payload_available"] = "online";
+        doc["payload_not_available"] = "offline";
+        doc["min"] = 25;
+        doc["max"] = 3000;
+        doc["step"] = 1;
+        doc["mode"] = "box";
+        doc["unit_of_measurement"] = "%";
+        doc["icon"] = "mdi:palette-outline";
+        fillDevice(doc["device"].to<JsonObject>());
+        char payload[900];
+        size_t n = serializeJson(doc, payload, sizeof(payload));
+        if (n > 0 && n < sizeof(payload)) {
+            client.publish(topicDiscCal[i], payload, true);
+        }
+    }
 }
 
 const char *MqttLamp::effectFor(OperationMode mode) const {
@@ -390,6 +503,39 @@ void MqttLamp::handleMessage(char *topic, byte *payload, unsigned int length) {
         return;
     }
 
+    if (strcmp(topic, topicCalStrengthCmd) == 0 || strcmp(topic, topicCalResetCmd) == 0) {
+        if (strcmp(topic, topicCalResetCmd) == 0) {
+            led.resetCalibrationDefaults();
+            calDirty = true;
+            return;
+        }
+        char tmp[16];
+        unsigned n = length < sizeof(tmp) - 1 ? length : sizeof(tmp) - 1;
+        memcpy(tmp, payload, n);
+        tmp[n] = '\0';
+        if (tmp[0] < '0' || tmp[0] > '9') {
+            return;
+        }
+        led.setCalibrationStrength(atoi(tmp));
+        calDirty = true;
+        return;
+    }
+
+    for (int i = 0; i < CAL_ENTITIES; i++) {
+        if (strcmp(topic, topicCalCmd[i]) == 0) {
+            char tmp[16];
+            unsigned n = length < sizeof(tmp) - 1 ? length : sizeof(tmp) - 1;
+            memcpy(tmp, payload, n);
+            tmp[n] = '\0';
+            if (tmp[0] < '0' || tmp[0] > '9') {
+                return;
+            }
+            led.setCalibrationGain(i / 3, i % 3, atoi(tmp));
+            calDirty = true;
+            return;
+        }
+    }
+
     if (strcmp(topic, topicLightCmd) != 0 || length == 0 || length > 512) {
         return;
     }
@@ -470,8 +616,22 @@ void MqttLamp::applyRemoteOutput() {
     led.setPWMDirectly(r, g, b);
 }
 
+void MqttLamp::publishCalibrationReports() {
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%d", led.getCalibrationStrength());
+    client.publish(topicCalStrengthState, buf, true);
+    for (int i = 0; i < CAL_ENTITIES; i++) {
+        snprintf(buf, sizeof(buf), "%d", led.getCalibrationGain(i / 3, i % 3));
+        client.publish(topicCalState[i], buf, true);
+    }
+    calDirty = false;
+}
+
 void MqttLamp::publishReports() {
     unsigned long now = millis();
+    if (calDirty && client.connected()) {
+        publishCalibrationReports();
+    }
     if (!dirty && !powerDirty && !kickDirty && now - lastCheck < 250) {
         return;
     }
